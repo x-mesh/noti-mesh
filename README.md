@@ -395,6 +395,7 @@ The tests use this template with sample values. They do not use a live Datadog a
 - If the service rejects a button press, the person who pressed it receives a message that only that person can see. The message gives the reason, for example an unregistered account or a current owner.
 - A severity rise requires a new acknowledgment. For P1 and P2, the service posts a new Slack message and mentions the group again.
 - Recovery closes the incident and cancels escalation. If the first event of an incident is a recovery, the server records the incident and sends no message. Unknown routes use the default group and display an unclassified marker.
+- An optional correlation key links incidents into one case only when service, environment, and key match. It does not change delivery deduplication or incident lifecycle.
 - Delivery jobs survive restarts. An uncertain Slack response can cause a duplicate message on retry.
 - The delivery flow shows provider acceptance, retry state, and Slack confirmations. SMTP acceptance does not prove inbox delivery. Telegram API acceptance does not prove that a user read the message.
 - Permanent provider errors stop automatic retries. After you correct the cause, an administrator can retry the failed delivery. The delivery flow records the administrator and retry time.
@@ -426,7 +427,11 @@ API routes require a configured source bearer token or a client token, except th
 
 Configured source tokens permit organization-wide incident reads. Tokens from the admin UI only read incidents from their own client. The list returns up to 100 incidents.
 
-The detail response contains events, delivery attempts, and incidents with a shared correlation ID. A correlation ID does not prove causation.
+The optional `correlation_key` groups incidents into one case only when service, environment, and key match.
+
+Before storage, the server trims the key. The trimmed UTF-8 value must contain one to 256 bytes and no control characters. A key that starts with `manual:`, without ASCII case distinction, returns HTTP 422. Case links do not suppress duplicate deliveries or merge incident lifecycles.
+
+The detail response contains events, delivery attempts, legacy `correlation_id` related incidents, and an optional case. A `correlation_id` does not prove causation and does not create automatic case links. A configured source token reads every case member summary. A client token reads only member summaries from its own source. A client token cannot discover the existence, count, IDs, or metadata of members from other sources.
 
 ## API reference and test console
 
@@ -603,6 +608,10 @@ The incident view shows the received events and messages for each level in the l
 The admin token permits assignment to registered responsible group members. Each assignment records the selected Slack user and its admin origin.
 
 The server rejects assignment if the incident state or sequence changes. Refresh the incident before another assignment attempt.
+
+An `admin` can detach an incident from its case with `POST /v1/admin/incidents/{id}/case/detach`.
+
+Send `{"expected_case_id":"..."}` in the JSON body. The endpoint returns 404 when the incident has no case. It returns 409 when the expected case ID is stale. This administrator endpoint does not appear in the public OpenAPI document.
 
 The incident detail can produce a post-incident draft in Korean Markdown. Select **초안 복사** or **Markdown 받기**. The draft lists the received events, Slack posts, email and Telegram acceptance, assignments, and confirmations in time order. It also gives the time from the first event to the first Slack post, the assignment, and the resolution. Write the cause, the impact, and the follow-up actions yourself. The draft does not use AI. `GET /v1/admin/incidents/{id}/report?offset_minutes=540` returns the same draft. The `offset_minutes` parameter sets the time zone of the draft in minutes east of UTC. The default is UTC.
 

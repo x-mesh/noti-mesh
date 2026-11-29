@@ -1,6 +1,7 @@
 mod admin;
 mod alertmanager;
 mod channels;
+mod correlation;
 mod evidence;
 mod health;
 mod messages;
@@ -84,6 +85,41 @@ struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_url: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventInput {
+    event_id: String,
+    service: String,
+    environment: String,
+    incident_key: String,
+    sequence: i64,
+    severity: i16,
+    recovered: bool,
+    occurred_at: String,
+    correlation_id: Option<String>,
+    correlation_key: Option<String>,
+    error_code: Option<String>,
+    summary: Option<String>,
+    source_url: Option<String>,
+}
+impl From<EventInput> for Event {
+    fn from(input: EventInput) -> Self {
+        Self {
+            event_id: input.event_id,
+            service: input.service,
+            environment: input.environment,
+            incident_key: input.incident_key,
+            sequence: input.sequence,
+            severity: input.severity,
+            recovered: input.recovered,
+            occurred_at: input.occurred_at,
+            correlation_id: input.correlation_id,
+            error_code: input.error_code,
+            summary: input.summary,
+            source_url: input.source_url,
+        }
+    }
+}
 type Failure = (StatusCode, String);
 fn authenticate(headers: &HeaderMap, app: &App) -> Result<String, Failure> {
     use hmac::{Hmac, Mac};
@@ -159,6 +195,7 @@ struct Preview {
     #[serde(default)]
     dry_run: bool,
 }
+#[cfg(test)]
 async fn ingest(
     State(app): State<Arc<App>>,
     Query(preview): Query<Preview>,
@@ -168,11 +205,31 @@ async fn ingest(
     let source = authenticate_client(&headers, &app, Some(&event.service)).await?;
     accept_event(&app, source, event, preview.dry_run).await
 }
+async fn ingest_input(
+    State(app): State<Arc<App>>,
+    Query(preview): Query<Preview>,
+    headers: HeaderMap,
+    Json(input): Json<EventInput>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let source = authenticate_client(&headers, &app, Some(&input.service)).await?;
+    let correlation_key = input.correlation_key.clone();
+    accept_event_correlated(&app, source, input.into(), correlation_key, preview.dry_run).await
+}
 /// With `dry_run`, validates and routes the event and returns the result without storing or sending it.
 async fn accept_event(
     app: &App,
     source: String,
     event: Event,
+    dry_run: bool,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    accept_event_correlated(app, source, event, None, dry_run).await
+}
+/// With `dry_run`, validates and routes the event and returns the result without storing or sending it.
+async fn accept_event_correlated(
+    app: &App,
+    source: String,
+    event: Event,
+    mut correlation_key: Option<String>,
     dry_run: bool,
 ) -> Result<(StatusCode, Json<Value>), Failure> {
     if !dry_run
@@ -183,6 +240,21 @@ async fn accept_event(
             StatusCode::SERVICE_UNAVAILABLE,
             "select a Slack channel and restart".into(),
         ));
+    }
+    if let Some(correlation_key) = correlation_key.as_mut() {
+        *correlation_key = correlation_key.trim().to_owned();
+        if correlation_key.is_empty()
+            || correlation_key.len() > 256
+            || correlation_key.chars().any(char::is_control)
+            || correlation_key
+                .get(.."manual:".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("manual:"))
+        {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid correlation key".into(),
+            ));
+        }
     }
     if !(1..=4).contains(&event.severity)
         || event.sequence < 0
@@ -230,8 +302,11 @@ async fn accept_event(
             "invalid summary or source URL".into(),
         ));
     }
-    let payload = serde_json::to_value(&event)
+    let mut payload = serde_json::to_value(&event)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid event".into()))?;
+    if let Some(correlation_key) = correlation_key.as_deref() {
+        payload["correlation_key"] = Value::String(correlation_key.to_owned());
+    }
     let (_, effective_priority, _) =
         app.config
             .route(&event.service, &event.environment, event.severity);
@@ -303,6 +378,17 @@ async fn accept_event(
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
+    if let Some(correlation_key) = correlation_key.as_deref() {
+        correlation::link_explicit_key(
+            &mut tx,
+            &id,
+            &event.service,
+            &event.environment,
+            correlation_key,
+        )
+        .await
+        .map_err(db_error)?;
+    }
     if notify || first {
         let (group, priority, _) =
             app.config
@@ -416,8 +502,15 @@ async fn detail(
     .map_err(db_error)?;
     let channels:Vec<(Value,)>=sqlx::query_as("SELECT jsonb_build_object('channel',channel,'state',state,'attempts',attempts,'sent_at',sent_at,'last_error',last_error) FROM channel_deliveries WHERE incident_id=$1 ORDER BY id DESC LIMIT 100").bind(&id).fetch_all(&app.db).await.map_err(db_error)?;
     let related:Vec<(String,)>=sqlx::query_as("SELECT DISTINCT e.incident_id FROM events e JOIN events own ON own.incident_id=$1 AND e.payload->>'correlation_id'=own.payload->>'correlation_id' WHERE e.incident_id<>$1 AND ($2::text IS NULL OR e.source=$2)").bind(&id).bind(source.starts_with("client:").then_some(source.as_str())).fetch_all(&app.db).await.map_err(db_error)?;
+    let case = correlation::case_for_incident(
+        &app.db,
+        &id,
+        source.starts_with("client:").then_some(source.as_str()),
+    )
+    .await
+    .map_err(db_error)?;
     Ok(Json(
-        json!({"incident":incident,"events":events.into_iter().map(|r|r.0).collect::<Vec<_>>(),"deliveries":deliveries.into_iter().map(|r|r.0).collect::<Vec<_>>(),"channels":channels.into_iter().map(|r|r.0).collect::<Vec<_>>(),"related_incidents":related.into_iter().map(|r|r.0).collect::<Vec<_>>()}),
+        json!({"incident":incident,"events":events.into_iter().map(|r|r.0).collect::<Vec<_>>(),"deliveries":deliveries.into_iter().map(|r|r.0).collect::<Vec<_>>(),"channels":channels.into_iter().map(|r|r.0).collect::<Vec<_>>(),"related_incidents":related.into_iter().map(|r|r.0).collect::<Vec<_>>(),"case":case}),
     ))
 }
 async fn operations(
@@ -609,7 +702,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(workflow::ai_worker(app.clone()));
     }
     let router = Router::new()
-        .route("/v1/events", post(ingest))
+        .route("/v1/events", post(ingest_input))
         .route("/v1/client", get(client_identity))
         .route("/v1/messages", post(messages::ingest))
         .route("/v1/messages/{id}", get(messages::status))

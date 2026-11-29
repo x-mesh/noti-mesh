@@ -142,3 +142,24 @@ a.nav-item{text-decoration:none}
  .detail-dialog[data-mode=inline] .detail-head h2{margin-top:0}
 }
 [data-jk-scheme="dark"] .incident-toolbar .status-filters button[aria-pressed=true]{background:var(--jk-ink);border-color:var(--jk-ink);color:var(--jk-canvas)}
+
+/* Case evidence stays inside the existing detail rhythm and wraps untrusted sender labels. */
+.case-section{min-width:0}
+.case-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.case-heading>div{min-width:0;flex:1 1 220px}
+.case-heading .jk-btn{flex:none}
+.case-evidence{margin:var(--jk-space-1) 0 0;color:var(--ops-muted);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.case-evidence strong{color:var(--ops-ink)}
+.case-key{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px;margin:10px 0 0;color:var(--ops-muted);font-size:12px}
+.case-key code{min-width:0;overflow-wrap:anywhere;white-space:normal;color:var(--ops-ink)}
+.case-key summary{cursor:pointer;color:var(--ops-muted);font-size:12px}
+.case-key details+code,.case-key>code{display:block;margin-top:6px}
+.case-members{display:grid;gap:6px;list-style:none;margin:12px 0 0;padding:0}
+.case-member{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0;padding:10px 12px;border:1px solid var(--jk-line);border-radius:var(--jk-radius-xs);background:var(--jk-fill)}
+.case-member.is-current{border-color:var(--jk-green-line)}
+.case-member-main{display:grid;gap:2px;min-width:0}
+.case-member-main strong,.case-member-main span{overflow-wrap:anywhere}
+.case-member-main strong{color:var(--ops-ink);font-size:13px;line-height:1.45}
+.case-member-main span{color:var(--ops-muted);font-size:12px;line-height:1.5}
+.case-member-state{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 0 auto;min-width:0}
+@media(max-width:760px){.case-member{align-items:stretch;flex-direction:column}.case-member-state{justify-content:flex-start}.case-heading .jk-btn{width:100%;justify-content:center}.case-key{grid-template-columns:minmax(0,1fr)}}
