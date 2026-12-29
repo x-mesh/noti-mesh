@@ -431,7 +431,9 @@ The optional `correlation_key` groups incidents into one case only when service,
 
 Before storage, the server trims the key. The trimmed UTF-8 value must contain one to 256 bytes and no control characters. A key that starts with `manual:`, without ASCII case distinction, returns HTTP 422. Case links do not suppress duplicate deliveries or merge incident lifecycles.
 
-The detail response contains events, delivery attempts, legacy `correlation_id` related incidents, and an optional case. A `correlation_id` does not prove causation and does not create automatic case links. A configured source token reads every case member summary. A client token reads only member summaries from its own source. A client token cannot discover the existence, count, IDs, or metadata of members from other sources.
+The detail response contains events, delivery attempts, legacy `correlation_id` related incidents, and an optional case. A `correlation_id` does not prove causation and does not create automatic case links. A configured source token reads member summaries from all sources. A client token reads only member summaries from its own source. A client token cannot discover the existence, count, IDs, or metadata of members from other sources.
+
+The case shows up to 100 members: the requested incident and the most recently linked members. If the token can read more members, `members_truncated` is `true`.
 
 ## API reference and test console
 

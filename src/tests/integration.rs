@@ -745,6 +745,171 @@ async fn admin_detaches_a_mis_correlated_incident_atomically() {
 }
 
 #[tokio::test]
+async fn detaching_the_last_member_removes_the_empty_case() {
+    let Some(fixture) = Fixture::with_app(grant_admins).await else {
+        return;
+    };
+    let router = correlation_router(&fixture);
+    let event = |event_id: &str, incident_key: &str, sequence: i64| {
+        let mut event =
+            serde_json::to_value(correlation_event(event_id, incident_key, sequence)).unwrap();
+        event["correlation_key"] = json!("shared-detach");
+        event
+    };
+    let first = create_incident(&router, event("last-a", "last-a", 1)).await;
+    let second = create_incident(&router, event("last-b", "last-b", 1)).await;
+    let (original_case,): (String,) =
+        sqlx::query_as("SELECT case_id FROM incident_cases WHERE incident_id=$1")
+            .bind(&first)
+            .fetch_one(&fixture.app.db)
+            .await
+            .unwrap();
+    let admin_router = fixture.admin_router();
+    let mut detached_cases = Vec::new();
+    for (incident, original_case_remains) in [(&first, true), (&second, false)] {
+        let (status, detached) = api_request(
+            &admin_router,
+            &format!("/v1/admin/incidents/{incident}/case/detach"),
+            NAMED_ADMIN,
+            Some(json!({"expected_case_id":original_case})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        detached_cases.push(detached["case_id"].as_str().unwrap().to_owned());
+        let (remains,): (bool,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM notification_cases WHERE id=$1)")
+                .bind(&original_case)
+                .fetch_one(&fixture.app.db)
+                .await
+                .unwrap();
+        assert_eq!(remains, original_case_remains);
+    }
+    let audited: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT incident_id,from_case_id,to_case_id FROM case_link_audit ORDER BY id",
+    )
+    .fetch_all(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        [
+            (
+                first.clone(),
+                original_case.clone(),
+                detached_cases[0].clone()
+            ),
+            (
+                second.clone(),
+                original_case.clone(),
+                detached_cases[1].clone()
+            ),
+        ]
+    );
+
+    assert_eq!(
+        create_incident(&router, event("last-a-2", "last-a", 2)).await,
+        first
+    );
+    let third = create_incident(&router, event("last-c", "last-c", 1)).await;
+    let memberships: Vec<(String, String)> =
+        sqlx::query_as("SELECT incident_id,case_id FROM incident_cases")
+            .fetch_all(&fixture.app.db)
+            .await
+            .unwrap();
+    let case_of = |incident: &str| {
+        memberships
+            .iter()
+            .find(|(id, _)| id == incident)
+            .map(|(_, case)| case.clone())
+            .unwrap()
+    };
+    assert_eq!(case_of(&first), detached_cases[0]);
+    assert_eq!(case_of(&second), detached_cases[1]);
+    assert_ne!(case_of(&third), original_case);
+    assert!(!detached_cases.contains(&case_of(&third)));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn case_detail_limits_members_and_keeps_the_requested_incident() {
+    let Some(fixture) = Fixture::with_app(grant_admins).await else {
+        return;
+    };
+    let admin_router = fixture.admin_router();
+    let (_, client) = api_request(
+        &admin_router,
+        "/v1/admin/tokens",
+        ADMIN_TOKEN,
+        Some(json!({"name":"client-a","service":"checkout"})),
+    )
+    .await;
+    let client_token = client["token"].as_str().unwrap();
+    let mut event = serde_json::to_value(correlation_event("own", "own", 1)).unwrap();
+    event["correlation_key"] = json!("crowded");
+    let (status, created) = api_request(
+        &correlation_router(&fixture),
+        "/v1/events",
+        client_token,
+        Some(event),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let own = created["incident_id"].as_str().unwrap().to_owned();
+    // Gives the case members `from..=to`, each linked later than the one before it and than `own`.
+    let add_members = async |source: &str, from: i32, to: i32| {
+        sqlx::query(
+            "WITH added AS (INSERT INTO incidents SELECT (jsonb_populate_record(i,jsonb_build_object('id',$2||'-'||lpad(n::text,3,'0'),'source',$2,'incident_key',$2||'-'||n))).* FROM incidents i,generate_series($3::int,$4::int) n WHERE i.id=$1 RETURNING id,incident_key) INSERT INTO incident_cases(incident_id,case_id,match_kind,linked_at) SELECT added.id,own.case_id,'explicit_key',own.linked_at+split_part(added.id,'-',-1)::int*interval '1 second' FROM added,incident_cases own WHERE own.incident_id=$1",
+        )
+        .bind(&own)
+        .bind(source)
+        .bind(from)
+        .bind(to)
+        .execute(&fixture.app.db)
+        .await
+        .unwrap();
+    };
+    let member_ids = |detail: &Value| -> Vec<String> {
+        detail["case"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let public_path = format!("/v1/incidents/{own}");
+    let admin_path = format!("/v1/admin/incidents/{own}");
+
+    add_members("other", 1, 99).await;
+    for (router, path, token) in [
+        (&fixture.router, &public_path, SOURCE_TOKEN),
+        (&admin_router, &admin_path, ADMIN_TOKEN),
+    ] {
+        let (_, detail) = api_request(router, path, token, None).await;
+        assert_eq!(member_ids(&detail).len(), 100);
+        assert_eq!(detail["case"]["members_truncated"], false);
+    }
+
+    add_members("other", 100, 150).await;
+    for (router, path, token) in [
+        (&fixture.router, &public_path, SOURCE_TOKEN),
+        (&admin_router, &admin_path, ADMIN_TOKEN),
+    ] {
+        let (_, detail) = api_request(router, path, token, None).await;
+        let members = member_ids(&detail);
+        assert_eq!(members.len(), 100);
+        assert!(members.contains(&own));
+        assert!(members.contains(&"other-150".to_owned()));
+        assert!(members.contains(&"other-052".to_owned()));
+        assert!(!members.contains(&"other-051".to_owned()));
+        assert_eq!(detail["case"]["members_truncated"], true);
+    }
+    let (_, client_detail) = api_request(&fixture.router, &public_path, client_token, None).await;
+    assert_eq!(member_ids(&client_detail), std::slice::from_ref(&own));
+    assert_eq!(client_detail["case"]["members_truncated"], false);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn correlation_key_validation_and_scope_keep_existing_data_unchanged() {
     let Some(fixture) = Fixture::new().await else {
         return;
@@ -2736,8 +2901,9 @@ fn openapi_documents_every_public_route() {
         ["schema"];
     let correlation_id = &event["properties"]["correlation_id"];
     let correlation_key = &event["properties"]["correlation_key"];
-    assert_eq!(correlation_key["minLength"], 1);
-    assert_eq!(correlation_key["maxLength"], 256);
+    assert_eq!(correlation_key["pattern"], r"\S");
+    // The server limit is in bytes after the trim, so a character limit would reject valid padded keys.
+    assert!(correlation_key.get("maxLength").is_none());
     let correlation_key_description = correlation_key["description"].as_str().unwrap();
     assert!(correlation_key_description.contains("manual:"));
     assert!(correlation_key_description.contains("service, environment, correlation_key"));
@@ -2761,6 +2927,7 @@ fn openapi_documents_every_public_route() {
             .contains("클라이언트 토큰")
     );
     assert_eq!(case["oneOf"][1]["properties"]["members"]["type"], "array");
+    assert_eq!(case["oneOf"][1]["properties"]["members"]["maxItems"], 100);
     assert!(
         spec["paths"]
             .get("/v1/admin/incidents/{id}/case/detach")

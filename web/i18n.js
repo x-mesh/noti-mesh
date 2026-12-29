@@ -58,6 +58,7 @@
     '수동 분리': 'Manual detach', '자동 key 연결': 'Automatic key match', '연결 근거 없음': 'No match evidence',
     '진단용 연결 key 보기': 'Show diagnostic connection key', '연결 key': 'Correlation key',
     '이 연결에는 현재 사건만 있습니다.': 'This connection currently contains only this incident.', '표시할 연결 사건이 없어요.': 'No connected incidents to show.',
+    '연결된 사건이 많아 현재 사건과 최근에 연결된 사건만 표시합니다.': 'This connection has many incidents. Only this incident and the most recently linked ones are shown.',
     '잘못 연결됨 · 분리': 'Wrong connection · detach', '이 사건은 별도 case로 분리되었습니다.': 'This incident was detached into its own case.',
     '같은 서비스와 환경의 correlation key를 기준으로 연결했습니다.': 'Matched by the correlation key in the same service and environment.',
     '이 사건을 연결에서 분리할까요? 사건 상태와 전달 이력은 바뀌지 않습니다.': 'Detach this incident from the connection? Its state and delivery history do not change.',

@@ -121,9 +121,8 @@
                       "string",
                       "null"
                     ],
-                    "minLength": 1,
-                    "maxLength": 256,
-                    "description": "선택한 자동 case 연결 키. 앞뒤 공백을 제거한 UTF-8 바이트 길이는 1~256이어야 하며 제어 문자를 넣을 수 없습니다. ASCII 대소문자를 구분하지 않는 `manual:` 접두사는 예약되어 422로 거부합니다. 같은 service, environment, correlation_key를 가진 사건만 같은 case에 자동 연결합니다. case 연결은 발송 중복을 억제하거나 사건 수명 주기를 병합하지 않습니다."
+                    "pattern": "\\S",
+                    "description": "선택한 자동 case 연결 키. 앞뒤 공백을 제거한 UTF-8 바이트 길이는 1~256이어야 하며 제어 문자를 넣을 수 없습니다. JSON Schema는 바이트 길이를 표현하지 못하므로 스키마를 통과한 값도 서버가 422로 거부할 수 있습니다. ASCII 대소문자를 구분하지 않는 `manual:` 접두사는 예약되어 422로 거부합니다. 같은 service, environment, correlation_key를 가진 사건만 같은 case에 자동 연결합니다. case 연결은 발송 중복을 억제하거나 사건 수명 주기를 병합하지 않습니다."
                   },
                   "error_code": {
                     "type": [
@@ -547,7 +546,8 @@
                             "service",
                             "environment",
                             "correlation_key",
-                            "members"
+                            "members",
+                            "members_truncated"
                           ],
                           "properties": {
                             "id": {
@@ -570,9 +570,14 @@
                               "type": "string",
                               "format": "date-time"
                             },
+                            "members_truncated": {
+                              "type": "boolean",
+                              "description": "토큰이 볼 수 있는 member가 100건을 넘어 목록이 잘렸으면 true. 볼 수 없는 member는 반영하지 않습니다."
+                            },
                             "members": {
                               "type": "array",
-                              "description": "가시성이 허용하는 case member 요약 목록",
+                              "maxItems": 100,
+                              "description": "가시성이 허용하는 case member 요약 목록. 조회한 사건과 최근에 연결된 member를 합쳐 최대 100건입니다.",
                               "items": {
                                 "type": "object",
                                 "required": [

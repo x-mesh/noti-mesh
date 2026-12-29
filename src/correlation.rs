@@ -1,14 +1,27 @@
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+/// Selects the case of incident `$1` with the given case fields. A non-null `$2` hides members of other sources.
+/// Returns the incident itself and its 99 most recently linked visible members. `members_truncated` counts
+/// visible members only, so a client token cannot learn from it that other sources have members.
+macro_rules! case_query {
+    ($fields:literal) => {
+        concat!(
+            "SELECT jsonb_build_object(",
+            $fields,
+            ",'members',visible.members,'members_truncated',visible.total>100) FROM incident_cases own JOIN notification_cases c ON c.id=own.case_id CROSS JOIN LATERAL (SELECT count(*) AS total,coalesce(jsonb_agg(jsonb_build_object('id',m.id,'source',m.source,'service',m.service,'environment',m.environment,'incident_key',m.incident_key,'severity',m.severity,'state',m.state,'owner',m.owner,'created_at',m.created_at,'updated_at',m.updated_at) ORDER BY m.created_at,m.id) FILTER (WHERE m.position<=99),'[]'::jsonb) AS members FROM (SELECT i.*,0 AS position FROM incidents i WHERE i.id=own.incident_id AND ($2::text IS NULL OR i.source=$2) UNION ALL (SELECT i.*,row_number() OVER (ORDER BY member.linked_at DESC,member.incident_id DESC) AS position FROM incident_cases member JOIN incidents i ON i.id=member.incident_id WHERE member.case_id=own.case_id AND member.incident_id<>own.incident_id AND ($2::text IS NULL OR i.source=$2) ORDER BY member.linked_at DESC,member.incident_id DESC LIMIT 100)) m) visible WHERE own.incident_id=$1"
+        )
+    };
+}
+
 pub(crate) async fn case_for_incident(
     db: &PgPool,
     incident_id: &str,
     source: Option<&str>,
 ) -> Result<Option<Value>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',c.id,'service',c.service,'environment',c.environment,'correlation_key',c.correlation_key,'created_at',c.created_at,'updated_at',c.updated_at,'members',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'source',i.source,'service',i.service,'environment',i.environment,'incident_key',i.incident_key,'severity',i.severity,'state',i.state,'owner',i.owner,'created_at',i.created_at,'updated_at',i.updated_at) ORDER BY i.created_at,i.id) FROM incident_cases member JOIN incidents i ON i.id=member.incident_id WHERE member.case_id=c.id AND ($2::text IS NULL OR i.source=$2)),'[]'::jsonb)) FROM incident_cases own JOIN notification_cases c ON c.id=own.case_id WHERE own.incident_id=$1",
-    )
+    sqlx::query_scalar(case_query!(
+        "'id',c.id,'service',c.service,'environment',c.environment,'correlation_key',c.correlation_key,'created_at',c.created_at,'updated_at',c.updated_at"
+    ))
     .bind(incident_id)
     .bind(source)
     .fetch_optional(db)
@@ -19,10 +32,11 @@ pub(crate) async fn admin_case_for_incident(
     db: &PgPool,
     incident_id: &str,
 ) -> Result<Option<Value>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',c.id,'service',c.service,'environment',c.environment,'correlation_key',c.correlation_key,'match_kind',own.match_kind,'match_value',own.match_value,'linked_by',own.linked_by,'members',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'source',i.source,'service',i.service,'environment',i.environment,'incident_key',i.incident_key,'severity',i.severity,'state',i.state,'owner',i.owner,'created_at',i.created_at,'updated_at',i.updated_at) ORDER BY i.created_at,i.id) FROM incident_cases member JOIN incidents i ON i.id=member.incident_id WHERE member.case_id=c.id),'[]'::jsonb)) FROM incident_cases own JOIN notification_cases c ON c.id=own.case_id WHERE own.incident_id=$1",
-    )
+    sqlx::query_scalar(case_query!(
+        "'id',c.id,'service',c.service,'environment',c.environment,'correlation_key',c.correlation_key,'match_kind',own.match_kind,'match_value',own.match_value,'linked_by',own.linked_by"
+    ))
     .bind(incident_id)
+    .bind(None::<&str>)
     .fetch_optional(db)
     .await
 }
