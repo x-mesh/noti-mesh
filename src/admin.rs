@@ -1,4 +1,4 @@
-use crate::{App, Failure, db_error};
+use crate::{App, Failure, correlation, db_error};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -285,6 +285,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/v1/admin", get(overview))
         .route("/v1/admin/incidents", get(incidents))
         .route("/v1/admin/incidents/{id}", get(detail))
+        .route("/v1/admin/incidents/{id}/case/detach", post(detach_case))
         .route(
             "/v1/admin/incidents/{id}/report",
             get(crate::report::incident),
@@ -491,8 +492,82 @@ async fn detail(
     let confirmations:Vec<(Value,)>=sqlx::query_as("SELECT to_jsonb(c) FROM confirmations c WHERE incident_id=$1 ORDER BY created_at DESC LIMIT 100").bind(&id).fetch_all(&app.db).await.map_err(db_error)?;
     let channels:Vec<(Value,)>=sqlx::query_as("SELECT to_jsonb(c)-'lease_token' FROM channel_deliveries c WHERE incident_id=$1 ORDER BY id DESC LIMIT 100").bind(&id).fetch_all(&app.db).await.map_err(db_error)?;
     let related:Vec<(Value,)>=sqlx::query_as("SELECT DISTINCT to_jsonb(i) FROM incidents i JOIN events e ON e.incident_id=i.id JOIN events own ON own.incident_id=$1 AND own.payload->>'correlation_id'=e.payload->>'correlation_id' WHERE i.id<>$1 LIMIT 20").bind(&id).fetch_all(&app.db).await.map_err(db_error)?;
+    let case = correlation::admin_case_for_incident(&app.db, &id)
+        .await
+        .map_err(db_error)?;
     Ok(Json(
-        json!({"incident":incident,"events":events.into_iter().map(|r|r.0).collect::<Vec<_>>(),"deliveries":deliveries.into_iter().map(|r|r.0).collect::<Vec<_>>(),"actions":actions.into_iter().map(|r|r.0).collect::<Vec<_>>(),"confirmations":confirmations.into_iter().map(|r|r.0).collect::<Vec<_>>(),"channels":channels.into_iter().map(|r|r.0).collect::<Vec<_>>(),"related":related.into_iter().map(|r|r.0).collect::<Vec<_>>()}),
+        json!({"incident":incident,"events":events.into_iter().map(|r|r.0).collect::<Vec<_>>(),"deliveries":deliveries.into_iter().map(|r|r.0).collect::<Vec<_>>(),"actions":actions.into_iter().map(|r|r.0).collect::<Vec<_>>(),"confirmations":confirmations.into_iter().map(|r|r.0).collect::<Vec<_>>(),"channels":channels.into_iter().map(|r|r.0).collect::<Vec<_>>(),"related":related.into_iter().map(|r|r.0).collect::<Vec<_>>(),"case":case}),
+    ))
+}
+#[derive(Deserialize)]
+struct DetachCase {
+    expected_case_id: String,
+}
+async fn detach_case(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<DetachCase>,
+) -> Result<Json<Value>, Failure> {
+    let principal = authorize_write(&headers, &app)?;
+    let mut tx = app.db.begin().await.map_err(db_error)?;
+    let membership = sqlx::query(
+        "SELECT ic.case_id,c.service,c.environment FROM incident_cases ic JOIN notification_cases c ON c.id=ic.case_id WHERE ic.incident_id=$1 FOR UPDATE",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?
+    .ok_or((StatusCode::NOT_FOUND, "incident case not found".into()))?;
+    let from_case_id: String = membership.get("case_id");
+    if from_case_id != input.expected_case_id {
+        return Err((
+            StatusCode::CONFLICT,
+            "incident case changed; refresh first".into(),
+        ));
+    }
+    let to_case_id = uuid::Uuid::new_v4().to_string();
+    let correlation_key = format!("manual:{to_case_id}");
+    sqlx::query(
+        "INSERT INTO notification_cases(id,service,environment,correlation_key) VALUES($1,$2,$3,$4)",
+    )
+    .bind(&to_case_id)
+    .bind(membership.get::<String, _>("service"))
+    .bind(membership.get::<String, _>("environment"))
+    .bind(&correlation_key)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    sqlx::query(
+        "UPDATE incident_cases SET case_id=$2,match_kind='manual_detach',match_value=NULL,linked_at=now(),linked_by=$3 WHERE incident_id=$1",
+    )
+    .bind(&id)
+    .bind(&to_case_id)
+    .bind(principal.label())
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    sqlx::query(
+        "INSERT INTO case_link_audit(incident_id,from_case_id,to_case_id,action,actor_kind,actor) VALUES($1,$2,$3,'detached',$4,$5)",
+    )
+    .bind(&id)
+    .bind(&from_case_id)
+    .bind(&to_case_id)
+    .bind(principal.kind)
+    .bind(&principal.actor)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    sqlx::query(
+        "DELETE FROM notification_cases c WHERE c.id=$1 AND NOT EXISTS(SELECT 1 FROM incident_cases ic WHERE ic.case_id=c.id)",
+    )
+    .bind(&from_case_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(Json(
+        json!({"case_id":to_case_id,"correlation_key":correlation_key}),
     ))
 }
 #[derive(Deserialize)]

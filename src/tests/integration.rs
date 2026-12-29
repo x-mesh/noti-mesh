@@ -3,6 +3,7 @@ use crate::test_support::{ADMIN_TOKEN, Fixture, NAMED_ADMIN, VIEWER, grant_admin
 use axum::{
     body::{Body, to_bytes},
     http::Request,
+    routing::post,
 };
 use tower::ServiceExt;
 
@@ -36,6 +37,24 @@ async fn create_incident(router: &Router, event: Value) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("event was not accepted: {status} {body}"))
         .to_owned()
+}
+fn correlation_router(fixture: &Fixture) -> Router {
+    Router::new()
+        .route("/v1/events", post(ingest_input))
+        .with_state(fixture.app.clone())
+}
+fn correlation_event(event_id: &str, incident_key: &str, sequence: i64) -> Event {
+    serde_json::from_value(json!({
+        "event_id":event_id,
+        "service":"checkout",
+        "environment":"production",
+        "incident_key":incident_key,
+        "sequence":sequence,
+        "severity":2,
+        "recovered":false,
+        "occurred_at":"2026-11-07T00:00:00Z"
+    }))
+    .unwrap()
 }
 async fn api_request(
     router: &Router,
@@ -300,6 +319,765 @@ async fn repeated_and_concurrent_events_coalesce_into_one_incident() {
         .await
         .unwrap();
     assert_eq!(queued, 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn cross_source_correlation_creates_one_case_without_merging_incidents() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let first = accept_event_correlated(
+        &fixture.app,
+        "source-a".into(),
+        correlation_event("case-a-1", "checkout-a", 1),
+        Some("deploy-42".into()),
+        false,
+    )
+    .await
+    .unwrap()
+    .1
+    .0["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = accept_event_correlated(
+        &fixture.app,
+        "source-b".into(),
+        correlation_event("case-b-1", "checkout-b", 1),
+        Some("deploy-42".into()),
+        false,
+    )
+    .await
+    .unwrap()
+    .1
+    .0["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(first, second);
+    let (cases,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM notification_cases WHERE service='checkout' AND environment='production' AND correlation_key='deploy-42'",
+    )
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    let (members,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM incident_cases WHERE case_id=(SELECT id FROM notification_cases WHERE service='checkout' AND environment='production' AND correlation_key='deploy-42')",
+    )
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!((cases, members), (1, 2));
+    let original_membership: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT case_id,match_kind,match_value,linked_by FROM incident_cases WHERE incident_id=$1",
+    )
+    .bind(&first)
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+
+    let _ = accept_event_correlated(
+        &fixture.app,
+        "source-a".into(),
+        correlation_event("case-a-2", "checkout-a", 2),
+        Some("deploy-42".into()),
+        false,
+    )
+    .await
+    .unwrap();
+    let _ = accept_event_correlated(
+        &fixture.app,
+        "source-a".into(),
+        correlation_event("case-a-3", "checkout-a", 3),
+        Some("different-key".into()),
+        false,
+    )
+    .await
+    .unwrap();
+    let preserved_membership: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT case_id,match_kind,match_value,linked_by FROM incident_cases WHERE incident_id=$1",
+    )
+    .bind(&first)
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    let (same_source_cases,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM notification_cases WHERE service='checkout' AND environment='production'",
+    )
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!(original_membership, preserved_membership);
+    assert_eq!(same_source_cases, 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn client_case_visibility_keeps_source_payloads_isolated() {
+    let Some(fixture) = Fixture::with_app(grant_admins).await else {
+        return;
+    };
+    let admin_router = fixture.admin_router();
+    let (_, client_a) = api_request(
+        &admin_router,
+        "/v1/admin/tokens",
+        ADMIN_TOKEN,
+        Some(json!({"name":"client-a","service":"checkout"})),
+    )
+    .await;
+    let (_, client_b) = api_request(
+        &admin_router,
+        "/v1/admin/tokens",
+        ADMIN_TOKEN,
+        Some(json!({"name":"client-b","service":"checkout"})),
+    )
+    .await;
+    let token_a = client_a["token"].as_str().unwrap();
+    let token_b = client_b["token"].as_str().unwrap();
+    let router = correlation_router(&fixture);
+    let event = |event_id: &str, incident_key: &str| {
+        json!({
+            "event_id":event_id,
+            "service":"checkout",
+            "environment":"production",
+            "incident_key":incident_key,
+            "sequence":1,
+            "severity":2,
+            "recovered":false,
+            "occurred_at":"2026-11-07T00:00:00Z",
+            "correlation_key":"deploy-42"
+        })
+    };
+    let (status, created_a) =
+        api_request(&router, "/v1/events", token_a, Some(event("a-1", "a"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, created_b) =
+        api_request(&router, "/v1/events", token_b, Some(event("b-1", "b"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let incident_a = created_a["incident_id"].as_str().unwrap();
+    let incident_b = created_b["incident_id"].as_str().unwrap();
+
+    let (_, detail_a) = api_request(
+        &fixture.router,
+        &format!("/v1/incidents/{incident_a}"),
+        token_a,
+        None,
+    )
+    .await;
+    let (_, detail_b) = api_request(
+        &fixture.router,
+        &format!("/v1/incidents/{incident_b}"),
+        token_b,
+        None,
+    )
+    .await;
+    for (detail, own, other, event_id) in [
+        (&detail_a, incident_a, incident_b, "a-1"),
+        (&detail_b, incident_b, incident_a, "b-1"),
+    ] {
+        let members = detail["case"]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0]["id"], own);
+        assert_ne!(members[0]["id"], other);
+        assert!(members[0].get("events").is_none());
+        assert!(members[0].get("deliveries").is_none());
+        assert_eq!(detail["events"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["events"][0]["event_id"], event_id);
+    }
+    assert_eq!(
+        api_request(
+            &fixture.router,
+            &format!("/v1/incidents/{incident_b}"),
+            token_a,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    let (_, source_detail) = api_request(
+        &fixture.router,
+        &format!("/v1/incidents/{incident_a}"),
+        SOURCE_TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!(
+        source_detail["case"]["members"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(source_detail["events"].as_array().unwrap().len(), 1);
+    assert_eq!(source_detail["events"][0]["event_id"], "a-1");
+
+    let uncorrelated = create_incident(
+        &fixture.router,
+        json!({
+            "event_id":"uncorrelated",
+            "service":"checkout",
+            "environment":"production",
+            "incident_key":"uncorrelated",
+            "sequence":1,
+            "severity":2,
+            "recovered":false,
+            "occurred_at":"2026-11-07T00:00:00Z"
+        }),
+    )
+    .await;
+    let (_, uncorrelated_detail) = api_request(
+        &fixture.router,
+        &format!("/v1/incidents/{uncorrelated}"),
+        SOURCE_TOKEN,
+        None,
+    )
+    .await;
+    assert!(uncorrelated_detail["case"].is_null());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn admin_detaches_a_mis_correlated_incident_atomically() {
+    let Some(fixture) = Fixture::with_app(grant_admins).await else {
+        return;
+    };
+    let first = accept_event_correlated(
+        &fixture.app,
+        "source-a".into(),
+        correlation_event("detach-a", "detach-a", 1),
+        Some("shared-detach".into()),
+        false,
+    )
+    .await
+    .unwrap()
+    .1
+    .0["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = accept_event_correlated(
+        &fixture.app,
+        "source-b".into(),
+        correlation_event("detach-b", "detach-b", 1),
+        Some("shared-detach".into()),
+        false,
+    )
+    .await
+    .unwrap()
+    .1
+    .0["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let admin_router = fixture.admin_router();
+    let (_, initial) = api_request(
+        &admin_router,
+        &format!("/v1/admin/incidents/{first}"),
+        ADMIN_TOKEN,
+        None,
+    )
+    .await;
+    let original_case = initial["case"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(initial["case"]["match_kind"], "explicit_key");
+    assert_eq!(initial["case"]["members"].as_array().unwrap().len(), 2);
+    let (incident_before, outbox_before): (Value, Value) = sqlx::query_as(
+        "SELECT to_jsonb(i),coalesce((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.id) FROM outbox o WHERE o.incident_id=i.id),'[]'::jsonb) FROM incidents i WHERE i.id=$1",
+    )
+    .bind(&first)
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        api_request(
+            &admin_router,
+            &format!("/v1/admin/incidents/{first}/case/detach"),
+            VIEWER,
+            Some(json!({"expected_case_id":original_case})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (case_after_viewer,): (String,) =
+        sqlx::query_as("SELECT case_id FROM incident_cases WHERE incident_id=$1")
+            .bind(&first)
+            .fetch_one(&fixture.app.db)
+            .await
+            .unwrap();
+    assert_eq!(case_after_viewer, original_case);
+
+    assert_eq!(
+        api_request(
+            &admin_router,
+            &format!("/v1/admin/incidents/{first}/case/detach"),
+            NAMED_ADMIN,
+            Some(json!({"expected_case_id":"stale"})),
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (case_after_stale,): (String,) =
+        sqlx::query_as("SELECT case_id FROM incident_cases WHERE incident_id=$1")
+            .bind(&first)
+            .fetch_one(&fixture.app.db)
+            .await
+            .unwrap();
+    assert_eq!(case_after_stale, original_case);
+
+    let (status, detached) = api_request(
+        &admin_router,
+        &format!("/v1/admin/incidents/{first}/case/detach"),
+        NAMED_ADMIN,
+        Some(json!({"expected_case_id":original_case})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detached_case = detached["case_id"].as_str().unwrap();
+    assert!(
+        detached["correlation_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("manual:")
+    );
+    let manual_key = detached["correlation_key"].as_str().unwrap();
+    let (events_before_manual, incidents_before_manual, memberships_before_manual):
+        (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM incidents), (SELECT count(*) FROM incident_cases)",
+    )
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    let manual_router = correlation_router(&fixture);
+    let (manual_status, _) = send(
+        &manual_router,
+        json!({
+            "event_id":"manual-key-reuse",
+            "service":"checkout",
+            "environment":"production",
+            "incident_key":"manual-key-reuse",
+            "sequence":1,
+            "severity":2,
+            "recovered":false,
+            "occurred_at":"2026-11-07T00:00:00Z",
+            "correlation_key":manual_key.to_ascii_uppercase()
+        }),
+    )
+    .await;
+    assert_eq!(manual_status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (events_after_manual, incidents_after_manual, memberships_after_manual): (i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM incidents), (SELECT count(*) FROM incident_cases)",
+        )
+        .fetch_one(&fixture.app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            events_after_manual,
+            incidents_after_manual,
+            memberships_after_manual
+        ),
+        (
+            events_before_manual,
+            incidents_before_manual,
+            memberships_before_manual
+        )
+    );
+    let (_, detail) = api_request(
+        &admin_router,
+        &format!("/v1/admin/incidents/{first}"),
+        NAMED_ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(detail["case"]["id"], detached_case);
+    assert_eq!(detail["case"]["match_kind"], "manual_detach");
+    assert!(detail["case"]["match_value"].is_null());
+    assert_eq!(detail["case"]["linked_by"], "alice");
+    assert_eq!(detail["case"]["members"].as_array().unwrap().len(), 1);
+    let (remaining_case,): (String,) =
+        sqlx::query_as("SELECT case_id FROM incident_cases WHERE incident_id=$1")
+            .bind(&second)
+            .fetch_one(&fixture.app.db)
+            .await
+            .unwrap();
+    assert_eq!(remaining_case, original_case);
+    let (incident_after, outbox_after): (Value, Value) = sqlx::query_as(
+        "SELECT to_jsonb(i),coalesce((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.id) FROM outbox o WHERE o.incident_id=i.id),'[]'::jsonb) FROM incidents i WHERE i.id=$1",
+    )
+    .bind(&first)
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!(incident_after, incident_before);
+    assert_eq!(outbox_after, outbox_before);
+    let audit: (String, String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT from_case_id,to_case_id,action,actor_kind,actor FROM case_link_audit WHERE incident_id=$1",
+    )
+    .bind(&first)
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        (
+            original_case.clone(),
+            detached_case.to_owned(),
+            "detached".into(),
+            "named_admin".into(),
+            Some("alice".into())
+        )
+    );
+    assert_eq!(
+        api_request(
+            &admin_router,
+            &format!("/v1/admin/incidents/{first}/case/detach"),
+            NAMED_ADMIN,
+            Some(json!({"expected_case_id":original_case})),
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn detaching_the_last_member_removes_the_empty_case() {
+    let Some(fixture) = Fixture::with_app(grant_admins).await else {
+        return;
+    };
+    let router = correlation_router(&fixture);
+    let event = |event_id: &str, incident_key: &str, sequence: i64| {
+        let mut event =
+            serde_json::to_value(correlation_event(event_id, incident_key, sequence)).unwrap();
+        event["correlation_key"] = json!("shared-detach");
+        event
+    };
+    let first = create_incident(&router, event("last-a", "last-a", 1)).await;
+    let second = create_incident(&router, event("last-b", "last-b", 1)).await;
+    let (original_case,): (String,) =
+        sqlx::query_as("SELECT case_id FROM incident_cases WHERE incident_id=$1")
+            .bind(&first)
+            .fetch_one(&fixture.app.db)
+            .await
+            .unwrap();
+    let admin_router = fixture.admin_router();
+    let mut detached_cases = Vec::new();
+    for (incident, original_case_remains) in [(&first, true), (&second, false)] {
+        let (status, detached) = api_request(
+            &admin_router,
+            &format!("/v1/admin/incidents/{incident}/case/detach"),
+            NAMED_ADMIN,
+            Some(json!({"expected_case_id":original_case})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        detached_cases.push(detached["case_id"].as_str().unwrap().to_owned());
+        let (remains,): (bool,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM notification_cases WHERE id=$1)")
+                .bind(&original_case)
+                .fetch_one(&fixture.app.db)
+                .await
+                .unwrap();
+        assert_eq!(remains, original_case_remains);
+    }
+    let audited: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT incident_id,from_case_id,to_case_id FROM case_link_audit ORDER BY id",
+    )
+    .fetch_all(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        [
+            (
+                first.clone(),
+                original_case.clone(),
+                detached_cases[0].clone()
+            ),
+            (
+                second.clone(),
+                original_case.clone(),
+                detached_cases[1].clone()
+            ),
+        ]
+    );
+
+    assert_eq!(
+        create_incident(&router, event("last-a-2", "last-a", 2)).await,
+        first
+    );
+    let third = create_incident(&router, event("last-c", "last-c", 1)).await;
+    let memberships: Vec<(String, String)> =
+        sqlx::query_as("SELECT incident_id,case_id FROM incident_cases")
+            .fetch_all(&fixture.app.db)
+            .await
+            .unwrap();
+    let case_of = |incident: &str| {
+        memberships
+            .iter()
+            .find(|(id, _)| id == incident)
+            .map(|(_, case)| case.clone())
+            .unwrap()
+    };
+    assert_eq!(case_of(&first), detached_cases[0]);
+    assert_eq!(case_of(&second), detached_cases[1]);
+    assert_ne!(case_of(&third), original_case);
+    assert!(!detached_cases.contains(&case_of(&third)));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn case_detail_limits_members_and_keeps_the_requested_incident() {
+    let Some(fixture) = Fixture::with_app(grant_admins).await else {
+        return;
+    };
+    let admin_router = fixture.admin_router();
+    let (_, client) = api_request(
+        &admin_router,
+        "/v1/admin/tokens",
+        ADMIN_TOKEN,
+        Some(json!({"name":"client-a","service":"checkout"})),
+    )
+    .await;
+    let client_token = client["token"].as_str().unwrap();
+    let mut event = serde_json::to_value(correlation_event("own", "own", 1)).unwrap();
+    event["correlation_key"] = json!("crowded");
+    let (status, created) = api_request(
+        &correlation_router(&fixture),
+        "/v1/events",
+        client_token,
+        Some(event),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let own = created["incident_id"].as_str().unwrap().to_owned();
+    // Gives the case members `from..=to`, each linked later than the one before it and than `own`.
+    let add_members = async |source: &str, from: i32, to: i32| {
+        sqlx::query(
+            "WITH added AS (INSERT INTO incidents SELECT (jsonb_populate_record(i,jsonb_build_object('id',$2||'-'||lpad(n::text,3,'0'),'source',$2,'incident_key',$2||'-'||n))).* FROM incidents i,generate_series($3::int,$4::int) n WHERE i.id=$1 RETURNING id,incident_key) INSERT INTO incident_cases(incident_id,case_id,match_kind,linked_at) SELECT added.id,own.case_id,'explicit_key',own.linked_at+split_part(added.id,'-',-1)::int*interval '1 second' FROM added,incident_cases own WHERE own.incident_id=$1",
+        )
+        .bind(&own)
+        .bind(source)
+        .bind(from)
+        .bind(to)
+        .execute(&fixture.app.db)
+        .await
+        .unwrap();
+    };
+    let member_ids = |detail: &Value| -> Vec<String> {
+        detail["case"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let public_path = format!("/v1/incidents/{own}");
+    let admin_path = format!("/v1/admin/incidents/{own}");
+
+    add_members("other", 1, 99).await;
+    for (router, path, token) in [
+        (&fixture.router, &public_path, SOURCE_TOKEN),
+        (&admin_router, &admin_path, ADMIN_TOKEN),
+    ] {
+        let (_, detail) = api_request(router, path, token, None).await;
+        assert_eq!(member_ids(&detail).len(), 100);
+        assert_eq!(detail["case"]["members_truncated"], false);
+    }
+
+    add_members("other", 100, 150).await;
+    for (router, path, token) in [
+        (&fixture.router, &public_path, SOURCE_TOKEN),
+        (&admin_router, &admin_path, ADMIN_TOKEN),
+    ] {
+        let (_, detail) = api_request(router, path, token, None).await;
+        let members = member_ids(&detail);
+        assert_eq!(members.len(), 100);
+        assert!(members.contains(&own));
+        assert!(members.contains(&"other-150".to_owned()));
+        assert!(members.contains(&"other-052".to_owned()));
+        assert!(!members.contains(&"other-051".to_owned()));
+        assert_eq!(detail["case"]["members_truncated"], true);
+    }
+    let (_, client_detail) = api_request(&fixture.router, &public_path, client_token, None).await;
+    assert_eq!(member_ids(&client_detail), std::slice::from_ref(&own));
+    assert_eq!(client_detail["case"]["members_truncated"], false);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn correlation_key_validation_and_scope_keep_existing_data_unchanged() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let router = correlation_router(&fixture);
+    let base = first_event();
+    assert_eq!(send(&router, base.clone()).await.0, StatusCode::ACCEPTED);
+    let (without_key_cases,): (i64,) = sqlx::query_as("SELECT count(*) FROM notification_cases")
+        .fetch_one(&fixture.app.db)
+        .await
+        .unwrap();
+    assert_eq!(without_key_cases, 0);
+
+    for (index, key) in [
+        ("empty", json!("   ")),
+        ("long", json!("x".repeat(257))),
+        ("control", json!("deploy\n42")),
+    ] {
+        let mut invalid = base.clone();
+        invalid["event_id"] = json!(format!("invalid-{index}"));
+        invalid["correlation_key"] = key;
+        assert_eq!(
+            send(&router, invalid).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let (events, cases, memberships): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM notification_cases), (SELECT count(*) FROM incident_cases)",
+    )
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!((events, cases, memberships), (1, 0, 0));
+
+    let mut boundary = base.clone();
+    boundary["event_id"] = json!("trimmed-key");
+    boundary["incident_key"] = json!("trimmed");
+    boundary["correlation_key"] = json!(format!(" {} ", "x".repeat(256)));
+    assert_eq!(send(&router, boundary).await.0, StatusCode::ACCEPTED);
+    let (stored_key,): (String,) = sqlx::query_as("SELECT correlation_key FROM notification_cases")
+        .fetch_one(&fixture.app.db)
+        .await
+        .unwrap();
+    assert_eq!(stored_key, "x".repeat(256));
+
+    let mut unicode_boundary = base.clone();
+    unicode_boundary["event_id"] = json!("unicode-boundary");
+    unicode_boundary["incident_key"] = json!("unicode-boundary");
+    unicode_boundary["correlation_key"] = json!(format!(" 가{}x ", "가".repeat(84)));
+    assert_eq!(
+        unicode_boundary["correlation_key"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .len(),
+        256
+    );
+    assert_eq!(
+        send(&router, unicode_boundary).await.0,
+        StatusCode::ACCEPTED
+    );
+
+    let mut unicode_too_long = base.clone();
+    unicode_too_long["event_id"] = json!("unicode-too-long");
+    unicode_too_long["incident_key"] = json!("unicode-too-long");
+    unicode_too_long["correlation_key"] = json!("가".repeat(86));
+    assert_eq!(
+        send(&router, unicode_too_long).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_correlation_keys_share_case_and_recovered_first_event_links() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let recovered = accept_event_correlated(
+        &fixture.app,
+        "source-a".into(),
+        serde_json::from_value(json!({
+            "event_id":"recovered-first",
+            "service":"checkout",
+            "environment":"production",
+            "incident_key":"recovered",
+            "sequence":1,
+            "severity":2,
+            "recovered":true,
+            "occurred_at":"2026-11-07T00:00:00Z"
+        }))
+        .unwrap(),
+        Some("recovered-key".into()),
+        false,
+    )
+    .await
+    .unwrap()
+    .1
+    .0["incident_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (recovered_member,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM incident_cases WHERE incident_id=$1")
+            .bind(recovered)
+            .fetch_one(&fixture.app.db)
+            .await
+            .unwrap();
+    assert_eq!(recovered_member, 1);
+
+    let mut concurrent = tokio::task::JoinSet::new();
+    for number in 0..12 {
+        let app = fixture.app.clone();
+        concurrent.spawn(async move {
+            accept_event_correlated(
+                &app,
+                "source-concurrent".into(),
+                correlation_event(
+                    &format!("concurrent-{number}"),
+                    &format!("incident-{number}"),
+                    1,
+                ),
+                Some("shared-concurrent".into()),
+                false,
+            )
+            .await
+        });
+    }
+    while let Some(result) = concurrent.join_next().await {
+        let _ = result.unwrap().unwrap();
+    }
+    let (cases, members): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM notification_cases WHERE service='checkout' AND environment='production' AND correlation_key='shared-concurrent'), (SELECT count(*) FROM incident_cases ic JOIN notification_cases nc ON nc.id=ic.case_id WHERE nc.correlation_key='shared-concurrent')",
+    )
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!((cases, members), (1, 12));
+
+    let mut staging = correlation_event("staging", "staging", 1);
+    staging.environment = "staging".into();
+    let _ = accept_event_correlated(
+        &fixture.app,
+        "source-a".into(),
+        staging,
+        Some("shared-concurrent".into()),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut another_service = correlation_event("payments", "payments", 1);
+    another_service.service = "payments".into();
+    let _ = accept_event_correlated(
+        &fixture.app,
+        "source-a".into(),
+        another_service,
+        Some("shared-concurrent".into()),
+        false,
+    )
+    .await
+    .unwrap();
+    let (scoped_cases,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM notification_cases WHERE correlation_key='shared-concurrent'",
+    )
+    .fetch_one(&fixture.app.db)
+    .await
+    .unwrap();
+    assert_eq!(scoped_cases, 3);
     fixture.close().await;
 }
 
@@ -2118,6 +2896,43 @@ fn openapi_documents_every_public_route() {
         .map(str::to_owned)
         .collect();
     assert_eq!(documented, routed);
+
+    let event = &spec["paths"]["/v1/events"]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"];
+    let correlation_id = &event["properties"]["correlation_id"];
+    let correlation_key = &event["properties"]["correlation_key"];
+    assert_eq!(correlation_key["pattern"], r"\S");
+    // The server limit is in bytes after the trim, so a character limit would reject valid padded keys.
+    assert!(correlation_key.get("maxLength").is_none());
+    let correlation_key_description = correlation_key["description"].as_str().unwrap();
+    assert!(correlation_key_description.contains("manual:"));
+    assert!(correlation_key_description.contains("service, environment, correlation_key"));
+    assert!(correlation_key_description.contains("발송 중복"));
+    assert!(
+        correlation_id["description"]
+            .as_str()
+            .unwrap()
+            .contains("자동 case 연결 키가 아닙니다")
+    );
+
+    let detail = &spec["paths"]["/v1/incidents/{id}"]["get"]["responses"]["200"];
+    let detail_description = detail["description"].as_str().unwrap();
+    assert!(detail_description.contains("case 전체 member 요약"));
+    assert!(detail_description.contains("다른 source member의 존재, 수, ID, metadata"));
+    let case = &detail["content"]["application/json"]["schema"]["properties"]["case"];
+    assert!(
+        case["description"]
+            .as_str()
+            .unwrap()
+            .contains("클라이언트 토큰")
+    );
+    assert_eq!(case["oneOf"][1]["properties"]["members"]["type"], "array");
+    assert_eq!(case["oneOf"][1]["properties"]["members"]["maxItems"], 100);
+    assert!(
+        spec["paths"]
+            .get("/v1/admin/incidents/{id}/case/detach")
+            .is_none()
+    );
 }
 
 #[tokio::test]
